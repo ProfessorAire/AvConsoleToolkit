@@ -19,6 +19,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AvConsoleToolkit.Connections;
+using AvConsoleToolkit.Utilities;
 using Spectre.Console;
 using Spectre.Console.Cli;
 using Spectre.Console.Rendering;
@@ -35,6 +36,8 @@ namespace AvConsoleToolkit.Commands
     {
         private readonly StringBuilder outputBuffer = new();
 
+        private readonly RemoteOutputBuffer remoteOutput = new();
+
         private CommandHistory? commandHistory;
 
         private string currentLine = string.Empty;
@@ -50,6 +53,8 @@ namespace AvConsoleToolkit.Commands
         private bool isDisconnected;
 
         private bool isExecutingNestedCommand;
+
+        private bool isInitialPrompt = true;
 
         private string originalTypedValue = string.Empty;
 
@@ -93,7 +98,7 @@ namespace AvConsoleToolkit.Commands
         /// <summary>
         /// Gets the Regex used to identify the device prompt.
         /// </summary>
-        [GeneratedRegex(@"^([^\r\n]*>) ?$", RegexOptions.Multiline)]
+        [GeneratedRegex(@"^([^\r\n]*>) ?(?=\r?$)", RegexOptions.Multiline)]
         protected partial Regex PromptRegex { get; }
 
         /// <summary>
@@ -782,7 +787,6 @@ namespace AvConsoleToolkit.Commands
         private IRenderable RenderPrompt()
         {
             Console.CursorVisible = false;
-            var components = new List<IRenderable>();
 
             // Don't render the prompt if disconnected
             if (this.isDisconnected || (!this.deviceConnection?.IsShellConnected ?? true))
@@ -790,16 +794,27 @@ namespace AvConsoleToolkit.Commands
                 return new Markup(string.Empty);
             }
 
-            // Optionally show the current local working directory above the prompt
-            var addNewLine = true;
-            if (Configuration.AppConfig.Settings.PassThrough.ShowWorkingDirectoryOnPrompt)
+            return this.RenderPromptContent(Configuration.AppConfig.Settings.PassThrough.ShowWorkingDirectoryOnPrompt, Environment.CurrentDirectory);
+        }
+
+        internal IRenderable RenderPromptContent(bool showWorkingDirectory, string workingDirectory)
+        {
+            var components = new List<IRenderable>();
+            var pendingOutput = TerminalOutputNormalizer.NormalizeCapturedOutput(this.remoteOutput.Pending, this.Prompt);
+            if (!string.IsNullOrEmpty(pendingOutput))
             {
-                components.Add(new Markup($"{Environment.NewLine}[dim]{Environment.CurrentDirectory.EscapeMarkup()}[/]"));
-                addNewLine = false;
+                components.Add(RenderRemoteOutput(pendingOutput));
+            }
+
+            // Optionally show the current local working directory above the prompt
+            var leadingNewLine = this.isInitialPrompt ? string.Empty : Environment.NewLine;
+            if (showWorkingDirectory)
+            {
+                components.Add(new Markup($"{leadingNewLine}[dim]{workingDirectory.EscapeMarkup()}[/]"));
             }
 
             // Build the prompt line with cursor position and selection highlighting
-            var promptPrefix = $"{(addNewLine ? Environment.NewLine : string.Empty)}{this.Prompt ?? "ACT>"} ";
+            var promptPrefix = $"{(showWorkingDirectory ? string.Empty : leadingNewLine)}{this.Prompt ?? "ACT>"} ";
             var markup = new StringBuilder(promptPrefix.EscapeMarkup());
 
             // Build the command line with cursor and selection highlighting
@@ -937,7 +952,59 @@ namespace AvConsoleToolkit.Commands
                 components.Add(historyPanel);
             }
 
+            if (this.isInitialPrompt && components.Count == 1)
+            {
+                // Spectre's live display emits cursor-up zero for a single row, which terminals treat as one.
+                components.Add(new Text(" "));
+            }
+
             return new Rows(components);
+        }
+
+        internal static IRenderable RenderRemoteOutput(string output) => new AnsiRemoteOutput(output);
+
+        internal string ProcessRemoteOutput(string data, bool isInitialDisplay)
+        {
+            var completed = this.remoteOutput.Append(data);
+            var output = TerminalOutputNormalizer.NormalizeCapturedOutput(completed, this.Prompt);
+            var pending = TerminalOutputNormalizer.NormalizeCapturedOutput(this.remoteOutput.Pending, this.Prompt);
+            if (!isInitialDisplay && (!string.IsNullOrEmpty(output) || !string.IsNullOrEmpty(pending)))
+            {
+                this.isInitialPrompt = false;
+            }
+
+            return output;
+        }
+
+        internal static void WriteRemoteOutput(LiveDisplayContext context, IAnsiConsole console, string output, IRenderable prompt)
+        {
+            // Clear the full live area before resetting its size and writing persistent output.
+            context.UpdateTarget(new Text(string.Empty));
+            context.UpdateTarget(null);
+            AnsiRemoteOutput.Write(console, output);
+            context.UpdateTarget(prompt);
+        }
+
+        private void FlushRemoteOutput(LiveDisplayContext context)
+        {
+            var pending = TerminalOutputNormalizer.NormalizeCapturedOutput(this.remoteOutput.TakePending(), this.Prompt);
+            if (!string.IsNullOrEmpty(pending))
+            {
+                this.isInitialPrompt = false;
+                WriteRemoteOutput(context, AnsiConsole.Console, pending + Environment.NewLine, this.RenderPrompt());
+            }
+        }
+
+        private async Task RunWithOutputFlushAsync(LiveDisplayContext context, Func<Task> action)
+        {
+            try
+            {
+                await action();
+            }
+            finally
+            {
+                this.FlushRemoteOutput(context);
+            }
         }
 
         private async Task RunInteractiveSessionAsync(CancellationToken cancellationToken)
@@ -950,6 +1017,7 @@ namespace AvConsoleToolkit.Commands
             // Create a cancellation token source that combines external cancellation with our session control
             this.sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var sessionToken = this.sessionCancellation.Token;
+            var initialPromptFilter = new InitialPromptFilter(this.PromptRegex);
 
             // Start background task to read from SSH
             var readTask = Task.Run(async () =>
@@ -977,16 +1045,8 @@ namespace AvConsoleToolkit.Commands
                             var data = await this.deviceConnection.ReadAsync(sessionToken);
                             lock (this.outputBuffer)
                             {
-                                if (this.Prompt is null)
-                                {
-                                    var match = this.PromptRegex.Match(data);
-                                    if (match.Success)
-                                    {
-                                        this.Prompt = match.Groups[1].Value;
-                                    }
-                                }
-
-                                this.outputBuffer.Append(data);
+                                this.outputBuffer.Append(initialPromptFilter.Append(data));
+                                this.Prompt = initialPromptFilter.Prompt;
                             }
                         }
                         else
@@ -1008,56 +1068,17 @@ namespace AvConsoleToolkit.Commands
             }, sessionToken);
 
             // Wait for initial prompt
-            while (this.Prompt == null)
+            while (true)
             {
+                lock (this.outputBuffer)
+                {
+                    if (this.Prompt != null)
+                    {
+                        break;
+                    }
+                }
+
                 await Task.Delay(100, sessionToken);
-            }
-
-            // Display initial output
-            string lastOutput;
-            lock (this.outputBuffer)
-            {
-                lastOutput = this.outputBuffer.ToString();
-                this.outputBuffer.Clear();
-            }
-
-            if (!string.IsNullOrEmpty(lastOutput))
-            {
-                // Strip trailing prompts from initial output to avoid duplicates
-                // Some devices send multiple prompts, so we need to remove all of them
-                if (this.Prompt != null)
-                {
-                    var outputToWrite = lastOutput;
-
-                    // Remove all instances of the prompt (with and without trailing space)
-                    var promptWithSpace = $"{this.Prompt} ";
-                    outputToWrite = outputToWrite.Replace(promptWithSpace, string.Empty);
-                    outputToWrite = outputToWrite.Replace(this.Prompt, string.Empty);
-
-                    // Clean up any resulting multiple consecutive newlines
-                    while (outputToWrite.Contains("\n\n\n"))
-                    {
-                        outputToWrite = outputToWrite.Replace("\n\n\n", "\n\n");
-                    }
-                    while (outputToWrite.Contains("\r\n\r\n\r\n"))
-                    {
-                        outputToWrite = outputToWrite.Replace("\r\n\r\n\r\n", "\r\n\r\n");
-                    }
-
-                    // Trim trailing whitespace
-                    outputToWrite = outputToWrite.TrimEnd('\r', '\n', ' ', '\t');
-                    if (!string.IsNullOrEmpty(outputToWrite))
-                    {
-                        outputToWrite += Environment.NewLine;
-                    }
-
-                    lastOutput = outputToWrite;
-                }
-
-                if (!string.IsNullOrEmpty(lastOutput))
-                {
-                    AnsiConsole.Write(lastOutput);
-                }
             }
 
             // Main input loop with live prompt display
@@ -1072,8 +1093,13 @@ namespace AvConsoleToolkit.Commands
                     this.liveDisplay = AnsiConsole.Live(this.RenderPrompt())
                         .AutoClear(true);
 
-                    await this.liveDisplay.StartAsync(async ctx =>
+                    await this.liveDisplay.StartAsync(ctx => this.RunWithOutputFlushAsync(ctx, async () =>
                         {
+                            if (initial)
+                            {
+                                ctx.UpdateTarget(this.RenderPrompt());
+                            }
+
                             while (!sessionToken.IsCancellationRequested &&
                                    !this.isExecutingNestedCommand &&
                                    !this.isDisconnected)
@@ -1096,48 +1122,19 @@ namespace AvConsoleToolkit.Commands
                                 // If there's new output, write it before the prompt
                                 if (!string.IsNullOrEmpty(newOutput))
                                 {
-                                    // Strip all occurrences of the prompt from device output to avoid duplicates
-                                    var outputToWrite = newOutput;
-                                    if (this.Prompt != null)
-                                    {
-                                        // Remove all instances of the prompt (with and without trailing space)
-                                        var promptWithSpace = $"{this.Prompt} ";
-                                        outputToWrite = outputToWrite.Replace(promptWithSpace, string.Empty);
-                                        outputToWrite = outputToWrite.Replace(this.Prompt, string.Empty);
+                                    var outputToWrite = this.ProcessRemoteOutput(newOutput, initial);
 
-                                        // Clean up any resulting multiple consecutive newlines
-                                        while (outputToWrite.Contains("\n\n\n"))
-                                        {
-                                            outputToWrite = outputToWrite.Replace("\n\n\n", "\n\n");
-                                        }
-                                        while (outputToWrite.Contains("\r\n\r\n\r\n"))
-                                        {
-                                            outputToWrite = outputToWrite.Replace("\r\n\r\n\r\n", "\r\n\r\n");
-                                        }
-
-                                        // Trim trailing whitespace and ensure single trailing newline
-                                        outputToWrite = outputToWrite.TrimEnd('\r', '\n', ' ', '\t');
-                                        if (!string.IsNullOrEmpty(outputToWrite))
-                                        {
-                                            outputToWrite += Environment.NewLine;
-                                        }
-                                    }
-
-                                    // Write the new output
                                     if (!string.IsNullOrEmpty(outputToWrite))
                                     {
-                                        //ctx.UpdateTarget(new Text(string.Empty));
-                                        AnsiConsole.Write(new Text(outputToWrite));
+                                        WriteRemoteOutput(ctx, AnsiConsole.Console, outputToWrite, this.RenderPrompt());
                                     }
+                                    else
+                                    {
+                                        ctx.UpdateTarget(this.RenderPrompt());
+                                    }
+                                }
 
-                                    // Update the live display
-                                    ctx.UpdateTarget(this.RenderPrompt());
-                                }
-                                else if (initial)
-                                {
-                                    ctx.UpdateTarget(this.RenderPrompt());
-                                    initial = false;
-                                }
+                                initial = false;
 
                                 // Check for keyboard input (only process if not disconnected)
                                 if (Console.KeyAvailable)
@@ -1146,6 +1143,7 @@ namespace AvConsoleToolkit.Commands
                                     // Handle Ctrl+X for exit (always allow exit)
                                     if (keyInfo.Key == ConsoleKey.X && keyInfo.Modifiers == ConsoleModifiers.Control)
                                     {
+                                        this.FlushRemoteOutput(ctx);
                                         await this.ExitSessionAsync();
                                         return; // Exit the Live context
                                     }
@@ -1228,6 +1226,7 @@ namespace AvConsoleToolkit.Commands
                                                     ctx.UpdateTarget(this.RenderPrompt());
 
                                                     // Now submit the selected command directly
+                                                    this.FlushRemoteOutput(ctx);
                                                     await this.SubmitCommandAsync(selectedCommand, sessionToken);
                                                     this.commandHistory?.ResetPosition();
 
@@ -1242,6 +1241,7 @@ namespace AvConsoleToolkit.Commands
                                                 }
                                                 else if (!string.IsNullOrWhiteSpace(this.currentLine))
                                                 {
+                                                    this.FlushRemoteOutput(ctx);
                                                     await this.SubmitCommandAsync(this.currentLine, sessionToken);
                                                     this.currentLine = string.Empty;
                                                     this.commandHistory?.ResetPosition();
@@ -1417,7 +1417,7 @@ namespace AvConsoleToolkit.Commands
                                     await Task.Delay(50, sessionToken);
                                 }
                             }
-                        });
+                        }));
 
                     this.liveDisplay = null;
 
@@ -1425,6 +1425,7 @@ namespace AvConsoleToolkit.Commands
                     if (this.isDisconnected)
                     {
                         inLiveMode = false;
+                        this.isInitialPrompt = false;
 
                         // Wait for reconnection
                         while (this.isDisconnected && !sessionToken.IsCancellationRequested)
@@ -1555,6 +1556,8 @@ namespace AvConsoleToolkit.Commands
                 // Just return, prompt will update naturally
                 return;
             }
+
+            this.isInitialPrompt = false;
 
             // Clear the live prompt before executing command
             AnsiConsole.Write("\r");
