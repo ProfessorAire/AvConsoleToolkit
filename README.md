@@ -26,4 +26,6 @@ For example, to upload a program while connected via `act crestron connect`, you
 
 Additionally, if your SSH connection drops for any reason the application will automatically attempt to reconnect to the device.
 
+The pass-through prompt displays the local working directory by default. In `act.config`, set `PassThrough.MaximumWorkingDirectoryLength` to cap its displayed character length, or `PassThrough.MaximumWorkingDirectoryParentDirectories` to limit the number of parent directories shown. Set either value to `0` to disable that limit. The directory is also shortened as needed to fit the console width, without splitting directory names. A full-width dark gray separator above the prompt is enabled by default and can be disabled with `PassThrough.ShowPromptSeparator=false`.
+
 Since only specific keys cause commands to be sent to the underlying device (Tab and Enter), the command you're currently typing is always persisted at the end of the session output, meaning that a command being typed won't have its text split by incoming data.

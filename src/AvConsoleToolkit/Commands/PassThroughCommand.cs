@@ -794,10 +794,22 @@ namespace AvConsoleToolkit.Commands
                 return new Markup(string.Empty);
             }
 
-            return this.RenderPromptContent(Configuration.AppConfig.Settings.PassThrough.ShowWorkingDirectoryOnPrompt, Environment.CurrentDirectory);
+            var settings = Configuration.AppConfig.Settings.PassThrough;
+            return this.RenderPromptContent(
+                settings.ShowWorkingDirectoryOnPrompt,
+                Environment.CurrentDirectory,
+                settings.MaximumWorkingDirectoryLength,
+                settings.MaximumWorkingDirectoryParentDirectories,
+                showPromptSeparator: settings.ShowPromptSeparator);
         }
 
-        internal IRenderable RenderPromptContent(bool showWorkingDirectory, string workingDirectory)
+        internal IRenderable RenderPromptContent(
+            bool showWorkingDirectory,
+            string workingDirectory,
+            int maximumWorkingDirectoryLength = 0,
+            int maximumWorkingDirectoryParentDirectories = 0,
+            int? consoleWidth = null,
+            bool showPromptSeparator = false)
         {
             var components = new List<IRenderable>();
             var pendingOutput = TerminalOutputNormalizer.NormalizeCapturedOutput(this.remoteOutput.Pending, this.Prompt);
@@ -806,16 +818,34 @@ namespace AvConsoleToolkit.Commands
                 components.Add(RenderRemoteOutput(pendingOutput));
             }
 
+            var leadingNewLine = Environment.NewLine;
+            if (!string.IsNullOrEmpty(leadingNewLine))
+            {
+                components.Add(new Text(string.Empty));
+            }
+
+            if (showPromptSeparator)
+            {
+                var separatorWidth = GetConsoleWidth(consoleWidth);
+                if (separatorWidth > 1)
+                {
+                    components.Add(new Markup($"[dim]{new string('─', separatorWidth - 1)}[/]"));
+                }
+            }
+
             // Optionally show the current local working directory above the prompt
-            var leadingNewLine = this.isInitialPrompt ? string.Empty : Environment.NewLine;
             if (showWorkingDirectory)
             {
-                components.Add(new Markup($"{leadingNewLine}[dim]{workingDirectory.EscapeMarkup()}[/]"));
+                var directory = TruncateWorkingDirectory(
+                    workingDirectory,
+                    maximumWorkingDirectoryLength,
+                    maximumWorkingDirectoryParentDirectories,
+                    GetConsoleWidth(consoleWidth));
+                components.Add(new Markup($"[dim]{directory.EscapeMarkup()}[/]"));
             }
 
             // Build the prompt line with cursor position and selection highlighting
-            var promptPrefix = $"{(showWorkingDirectory ? string.Empty : leadingNewLine)}{this.Prompt ?? "ACT>"} ";
-            var markup = new StringBuilder(promptPrefix.EscapeMarkup());
+            var markup = new StringBuilder($"{this.Prompt ?? "ACT>"} ".EscapeMarkup());
 
             // Build the command line with cursor and selection highlighting
             for (var i = 0; i < this.currentLine.Length; i++)
@@ -952,13 +982,72 @@ namespace AvConsoleToolkit.Commands
                 components.Add(historyPanel);
             }
 
-            if (this.isInitialPrompt && components.Count == 1)
+            if (this.isInitialPrompt && components.Count == 1 && !showWorkingDirectory && !showPromptSeparator)
             {
                 // Spectre's live display emits cursor-up zero for a single row, which terminals treat as one.
                 components.Add(new Text(" "));
             }
 
             return new Rows(components);
+        }
+
+        private static int GetConsoleWidth(int? widthOverride)
+        {
+            if (widthOverride.HasValue)
+            {
+                return widthOverride.Value;
+            }
+
+            return Console.IsOutputRedirected ? AnsiConsole.Profile.Width : Console.WindowWidth;
+        }
+
+        internal static string TruncateWorkingDirectory(
+            string workingDirectory,
+            int maximumLength,
+            int maximumParentDirectories,
+            int consoleWidth)
+        {
+            var maximumDisplayLength = int.MaxValue;
+            if (maximumLength > 0)
+            {
+                maximumDisplayLength = Math.Min(maximumDisplayLength, maximumLength);
+            }
+
+            if (consoleWidth > 0)
+            {
+                maximumDisplayLength = Math.Min(maximumDisplayLength, consoleWidth);
+            }
+
+            var normalizedPath = workingDirectory.Replace('\\', '/');
+            var directories = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var isTooLong = workingDirectory.Length > maximumDisplayLength;
+            var isTooDeep = maximumParentDirectories > 0 && directories.Length > (long)maximumParentDirectories + 1;
+            if (!isTooLong && !isTooDeep)
+            {
+                return normalizedPath;
+            }
+
+            var maximumDirectories = maximumParentDirectories > 0
+                ? (int)Math.Min(directories.Length, (long)maximumParentDirectories + 1)
+                : directories.Length;
+            var firstDirectory = directories.Length - maximumDirectories;
+            var suffix = new List<string>();
+            var suffixLength = 3;
+            for (var index = directories.Length - 1; index >= firstDirectory; index--)
+            {
+                var nextLength = suffixLength + directories[index].Length + 1;
+                if (nextLength > maximumDisplayLength)
+                {
+                    break;
+                }
+
+                suffix.Insert(0, directories[index]);
+                suffixLength = nextLength;
+            }
+
+            return suffix.Count == 0
+                ? new string('.', Math.Min(3, maximumDisplayLength))
+                : $".../{string.Join('/', suffix)}";
         }
 
         internal static IRenderable RenderRemoteOutput(string output) => new AnsiRemoteOutput(output);
