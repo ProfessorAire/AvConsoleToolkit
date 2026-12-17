@@ -515,7 +515,7 @@ namespace AvConsoleToolkit.Connections
                     if (writeReceivedData)
                     {
                         // Print output as it's received
-                        AnsiConsole.Write(AvConsoleToolkit.Utilities.TerminalOutputNormalizer.NormalizeForDisplay(data));
+                        AnsiConsole.Write(data);
                     }
 
                     var currentOutput = output.ToString();

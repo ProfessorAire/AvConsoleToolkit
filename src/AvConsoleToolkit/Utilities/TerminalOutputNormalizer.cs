@@ -10,29 +10,16 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 // </copyright>
 
-using System;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace AvConsoleToolkit.Utilities
 {
     /// <summary>
-    /// Normalizes terminal output captured from shell streams before writing it to the console.
-    /// Some devices emit carriage returns (\r) while updating the same line; those should not be
-    /// rendered as raw terminal carriage returns because they cause line wrapping and duplicated output.
+    /// Removes device prompt echoes from captured terminal output.
     /// </summary>
     internal static class TerminalOutputNormalizer
     {
-        public static string NormalizeForDisplay(string? value)
-        {
-            if (string.IsNullOrEmpty(value))
-            {
-                return value ?? string.Empty;
-            }
-
-            // Remove carriage-return rewrites used by devices to redraw the current line,
-            // but preserve actual newline characters that are part of the remote stream.
-            return value.Replace("\r", string.Empty);
-        }
-
         public static string NormalizeCapturedOutput(string? value, string? prompt = null)
         {
             if (string.IsNullOrEmpty(value))
@@ -40,29 +27,101 @@ namespace AvConsoleToolkit.Utilities
                 return string.Empty;
             }
 
-            var normalized = NormalizeForDisplay(value);
-
             if (!string.IsNullOrWhiteSpace(prompt))
             {
                 var promptWithSpace = $"{prompt} ";
-                normalized = normalized.Replace(promptWithSpace, string.Empty);
-                normalized = normalized.Replace(prompt, string.Empty);
+                value = value.Replace(promptWithSpace, string.Empty);
+                value = value.Replace(prompt, string.Empty);
             }
 
-            while (normalized.Contains("\n\n\n"))
+            return value;
+        }
+    }
+
+    /// <summary>
+    /// Suppresses startup output through the first device prompt.
+    /// </summary>
+    internal sealed class InitialPromptFilter
+    {
+        private readonly StringBuilder startup = new();
+
+        private readonly Regex promptRegex;
+
+        private bool skipPromptSpace;
+
+        public InitialPromptFilter(Regex promptRegex)
+        {
+            this.promptRegex = promptRegex;
+        }
+
+        public string? Prompt { get; private set; }
+
+        public string Append(string value)
+        {
+            if (this.Prompt != null)
             {
-                normalized = normalized.Replace("\n\n\n", "\n\n");
+                if (this.skipPromptSpace && value.Length > 0)
+                {
+                    this.skipPromptSpace = false;
+                    return value[0] == ' ' ? value[1..] : value;
+                }
+
+                return value;
             }
 
-            var hadTrailingNewLine = normalized.EndsWith('\n') || normalized.EndsWith('\r');
-            normalized = normalized.TrimEnd('\r', '\n');
-
-            if (hadTrailingNewLine && !string.IsNullOrEmpty(normalized))
+            this.startup.Append(value);
+            var buffered = this.startup.ToString();
+            var match = this.promptRegex.Match(buffered);
+            if (!match.Success)
             {
-                normalized += Environment.NewLine;
+                return string.Empty;
             }
 
-            return normalized;
+            this.Prompt = match.Groups[1].Value;
+            var end = match.Index + match.Length;
+            this.skipPromptSpace = end == buffered.Length && match.Value.EndsWith('>');
+            this.startup.Clear();
+            return buffered[end..];
+        }
+    }
+
+    /// <summary>
+    /// Keeps an unfinished remote line available for the live display until it can be committed.
+    /// </summary>
+    internal sealed class RemoteOutputBuffer
+    {
+        private readonly StringBuilder pending = new();
+
+        public string Pending => this.pending.ToString();
+
+        public string Append(string value)
+        {
+            this.pending.Append(value);
+            var lastNewLine = -1;
+            for (var i = this.pending.Length - 1; i >= 0; i--)
+            {
+                if (this.pending[i] == '\n')
+                {
+                    lastNewLine = i;
+                    break;
+                }
+            }
+
+            if (lastNewLine < 0)
+            {
+                return string.Empty;
+            }
+
+            var completed = this.pending.ToString(0, lastNewLine + 1);
+            this.pending.Remove(0, lastNewLine + 1);
+            return completed;
+        }
+
+        public string TakePending()
+        {
+            var result = this.pending.ToString();
+            this.pending.Clear();
+            return result;
         }
     }
 }
