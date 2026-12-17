@@ -68,7 +68,7 @@ namespace AvConsoleToolkit.Tests.Commands
 
         [TestCase(false)]
         [TestCase(true)]
-        public void InitialPromptHasNoLeadingLineBreakAcrossRedraws(bool showDirectory)
+        public void InitialPromptHasConsistentBlankLineAcrossRedraws(bool showDirectory)
         {
             using var console = new TestConsole { EmitAnsiSequences = true };
             console.Profile.Width = 80;
@@ -84,10 +84,11 @@ namespace AvConsoleToolkit.Tests.Commands
                 var screen = RenderScreen(console.Output, 80);
                 Assert.That(screen[0], Is.EqualTo("Press Ctrl+X to exit"));
                 Assert.That(screen[1], Is.Empty);
-                Assert.That(screen[2], Is.EqualTo(showDirectory ? directory : "ACT>"));
+                Assert.That(screen[2], Is.Empty);
+                Assert.That(screen[3], Is.EqualTo(showDirectory ? "D:/work" : "ACT>"));
                 if (showDirectory)
                 {
-                    Assert.That(screen[3], Is.EqualTo("ACT>"));
+                    Assert.That(screen[4], Is.EqualTo("ACT>"));
                 }
 
                 var output = command.ProcessRemoteOutput("remote output\r\n", isInitialDisplay: false);
@@ -95,7 +96,7 @@ namespace AvConsoleToolkit.Tests.Commands
                 screen = RenderScreen(console.Output, 80);
                 Assert.That(screen[2], Is.EqualTo("remote output"));
                 Assert.That(screen[3], Is.Empty);
-                Assert.That(screen[4], Is.EqualTo(showDirectory ? directory : "ACT>"));
+                Assert.That(screen[4], Is.EqualTo(showDirectory ? "D:/work" : "ACT>"));
                 if (showDirectory)
                 {
                     Assert.That(screen[5], Is.EqualTo("ACT>"));
@@ -103,33 +104,122 @@ namespace AvConsoleToolkit.Tests.Commands
             });
         }
 
-        [TestCase(false)]
-        [TestCase(true)]
-        public void BufferedOutputDoesNotAddALeadingBreakToTheFirstPrompt(bool showDirectory)
+        [Test]
+        public void PromptSeparatorOccupiesItsOwnRowAndClearsWithPromptAfterOutput()
         {
             using var console = new TestConsole { EmitAnsiSequences = true };
-            console.Profile.Width = 80;
-            const string directory = @"D:\work";
+            const int width = 40;
+            console.Profile.Width = width;
             var command = new PromptTestCommand();
-            AnsiRemoteOutput.Write(console, "Press Ctrl+X to exit\r\n\r\n");
+            var prompt = command.RenderPromptContent(true, "D:/work", consoleWidth: width, showPromptSeparator: true);
 
-            console.Live(command.RenderPromptContent(showDirectory, directory)).Start(context =>
+            console.Live(prompt).Start(context =>
             {
-                context.UpdateTarget(command.RenderPromptContent(showDirectory, directory));
-                var output = command.ProcessRemoteOutput("buffered output\r\n", isInitialDisplay: true);
-                PassThroughCommand<PassThroughSettings>.WriteRemoteOutput(context, console, output, command.RenderPromptContent(showDirectory, directory));
-                context.UpdateTarget(command.RenderPromptContent(showDirectory, directory));
+                context.UpdateTarget(prompt);
+                var initialScreen = RenderScreen(console.Output, width);
+                var initialSeparatorLine = Array.FindIndex(initialScreen, line => line.Length == width - 1 && line.All(character => character == '─'));
+                var initialDirectoryLine = Array.IndexOf(initialScreen, "D:/work");
+                var initialPromptLine = Array.FindIndex(initialScreen, line => line.StartsWith("ACT>", StringComparison.Ordinal));
+                Assert.That(initialSeparatorLine, Is.GreaterThanOrEqualTo(0));
+                Assert.That(initialDirectoryLine, Is.EqualTo(initialSeparatorLine + 1));
+                Assert.That(initialPromptLine, Is.EqualTo(initialDirectoryLine + 1));
 
-                var screen = RenderScreen(console.Output, 80);
-                Assert.That(screen[0], Is.EqualTo("Press Ctrl+X to exit"));
-                Assert.That(screen[1], Is.Empty);
-                Assert.That(screen[2], Is.EqualTo("buffered output"));
-                Assert.That(screen[3], Is.EqualTo(showDirectory ? directory : "ACT>"));
-                if (showDirectory)
-                {
-                    Assert.That(screen[4], Is.EqualTo("ACT>"));
-                }
+                var currentLineField = typeof(PassThroughCommand<PassThroughSettings>).GetField(
+                    "currentLine",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert.That(currentLineField, Is.Not.Null);
+                currentLineField!.SetValue(command, "ls");
+                var typedPrompt = command.RenderPromptContent(true, "D:/work", consoleWidth: width, showPromptSeparator: true);
+                context.UpdateTarget(typedPrompt);
+                var typedScreen = RenderScreen(console.Output, width);
+                var typedSeparatorLine = Array.FindIndex(typedScreen, line => line.Length == width - 1 && line.All(character => character == '─'));
+                var typedDirectoryLine = Array.IndexOf(typedScreen, "D:/work");
+                var typedCommandLine = Array.FindIndex(typedScreen, line => line.StartsWith("ACT> ls", StringComparison.Ordinal));
+                Assert.That(typedSeparatorLine, Is.GreaterThanOrEqualTo(0));
+                Assert.That(typedDirectoryLine, Is.EqualTo(typedSeparatorLine + 1));
+                Assert.That(typedCommandLine, Is.EqualTo(typedDirectoryLine + 1));
+                currentLineField.SetValue(command, string.Empty);
+
+                var output = command.ProcessRemoteOutput("command output\r\n", isInitialDisplay: false);
+                PassThroughCommand<PassThroughSettings>.WriteRemoteOutput(
+                    context,
+                    console,
+                    output,
+                    command.RenderPromptContent(true, "D:/work", consoleWidth: width, showPromptSeparator: true));
+
+                var screen = RenderScreen(console.Output, width);
+                var outputLine = Array.IndexOf(screen, "command output");
+                var separatorLine = Array.FindLastIndex(screen, line => line.Length == width - 1 && line.All(character => character == '─'));
+                var directoryLine = Array.IndexOf(screen, "D:/work");
+                var promptLine = Array.FindIndex(screen, line => line.StartsWith("ACT>", StringComparison.Ordinal));
+
+                Assert.That(outputLine, Is.GreaterThanOrEqualTo(0));
+                Assert.That(separatorLine, Is.GreaterThan(outputLine));
+                Assert.That(screen[separatorLine - 1], Is.Empty);
+                Assert.That(directoryLine, Is.EqualTo(separatorLine + 1));
+                Assert.That(promptLine, Is.EqualTo(directoryLine + 1));
             });
+        }
+
+        [Test]
+        public void WorkingDirectoryUsesForwardSlashesWhenNoTruncationIsNeeded()
+        {
+            var rendered = PassThroughCommand<PassThroughSettings>.TruncateWorkingDirectory(@"c:\this\is\a\directory", 0, 0, 80);
+
+            Assert.That(rendered, Is.EqualTo("c:/this/is/a/directory"));
+        }
+
+        [Test]
+        public void WorkingDirectoryTruncationHonorsMaximumLengthWithoutPartialNames()
+        {
+            const string directory = "c:/this/is/a/long/test/directory";
+
+            var rendered = PassThroughCommand<PassThroughSettings>.TruncateWorkingDirectory(directory, 20, 0, 80);
+
+            Assert.That(rendered, Is.EqualTo(".../test/directory"));
+        }
+
+        [Test]
+        public void WorkingDirectoryTruncationHonorsParentDirectoryLimit()
+        {
+            const string directory = "c:/this/is/a/long/test/directory/";
+
+            var rendered = PassThroughCommand<PassThroughSettings>.TruncateWorkingDirectory(directory, 0, 3, 80);
+
+            Assert.That(rendered, Is.EqualTo(".../a/long/test/directory"));
+        }
+
+        [Test]
+        public void WorkingDirectoryTruncationUsesConsoleWidthWhenOtherLimitsAreDisabled()
+        {
+            const string directory = "c:/this/is/a/long/test/directory";
+
+            var rendered = PassThroughCommand<PassThroughSettings>.TruncateWorkingDirectory(directory, 0, 0, 20);
+
+            Assert.That(rendered, Is.EqualTo(".../test/directory"));
+            Assert.That(rendered.Length, Is.LessThanOrEqualTo(20));
+        }
+
+        [Test]
+        public void WorkingDirectoryTruncationKeepsAnOverlongDirectoryNameWhole()
+        {
+            var rendered = PassThroughCommand<PassThroughSettings>.TruncateWorkingDirectory("c:/this/is/a/verylongname", 8, 0, 80);
+
+            Assert.That(rendered, Is.EqualTo("..."));
+        }
+
+        [Test]
+        public void RenderedPromptUsesConfiguredWorkingDirectoryTruncation()
+        {
+            using var console = new TestConsole { EmitAnsiSequences = true };
+            var command = new PromptTestCommand();
+            var options = new RenderOptions(console.Profile.Capabilities, new Size(80, 24));
+
+            var rendered = command.RenderPromptContent(true, "c:/this/is/a/long/test/directory", 0, 3, 80)
+                .Render(options, 80);
+            var text = string.Concat(rendered.Select(segment => segment.Text));
+
+            Assert.That(text, Does.Contain(".../a/long/test/directory"));
         }
 
         [Test]
@@ -237,7 +327,7 @@ namespace AvConsoleToolkit.Tests.Commands
             foreach (var character in ColoredLogLine)
             {
                 Assert.That(buffer.Append(character.ToString()), Is.Empty);
-                var rendered = (PassThroughCommand<PassThroughSettings>.RenderRemoteOutput(buffer.Pending)).Render(options, 80);
+                var rendered = PassThroughCommand<PassThroughSettings>.RenderRemoteOutput(buffer.Pending).Render(options, 80);
                 Assert.That(rendered.Any(segment => segment.IsLineBreak), Is.False);
             }
 
@@ -346,7 +436,7 @@ namespace AvConsoleToolkit.Tests.Commands
                     }
 
                     var start = console.Output.Length;
-                    IRenderable target = buffer.Pending.Length == 0
+                    var target = buffer.Pending.Length == 0
                         ? prompt
                         : new Rows(new Text(buffer.Pending), prompt);
                     PassThroughCommand<PassThroughSettings>.WriteRemoteOutput(context, console, completed, target);

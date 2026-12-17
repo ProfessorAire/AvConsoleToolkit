@@ -48,5 +48,23 @@ namespace AvConsoleToolkit.Configuration
         /// </summary>
         [DefaultValue(true)]
         bool ShowWorkingDirectoryOnPrompt { get; set; }
+
+        /// <summary>
+        /// Gets or sets the maximum character length of the displayed working directory. A value of 0 disables this limit.
+        /// </summary>
+        [DefaultValue(0)]
+        int MaximumWorkingDirectoryLength { get; set; }
+
+        /// <summary>
+        /// Gets or sets the maximum number of parent directories shown before the current directory. A value of 0 disables this limit.
+        /// </summary>
+        [DefaultValue(0)]
+        int MaximumWorkingDirectoryParentDirectories { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether to show a separator rule above the pass-through prompt.
+        /// </summary>
+        [DefaultValue(true)]
+        bool ShowPromptSeparator { get; set; }
     }
 }
