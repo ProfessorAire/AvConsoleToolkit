@@ -97,6 +97,7 @@ namespace AvConsoleToolkit.Commands.Crestron
             // Send a newline to trigger the initial prompt and header
             if (this.SshConnection != null)
             {
+                await this.SshConnection.WriteLineAsync(string.Empty);
                 await this.SshConnection.WriteLineAsync("echo off", cancellationToken);
             }
 

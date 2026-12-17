@@ -17,7 +17,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using AvConsoleToolkit.CertManager;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using ReactiveUI.Builder;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -32,6 +34,11 @@ namespace AvConsoleToolkit.Commands.Cert
         /// <inheritdoc/>
         public override async Task<int> ExecuteAsync(CommandContext context, CertServeSettings settings, CancellationToken cancellationToken)
         {
+            // Initialize ReactiveUI before anything that uses it
+            RxAppBuilder.CreateReactiveUIBuilder()
+                .WithCoreServices()
+                .BuildApp();
+
             var dbPath = settings.ResolveDbPath()
                 ?? Path.Combine(Environment.CurrentDirectory, CertDatabase.DefaultFileName);
 
@@ -42,8 +49,6 @@ namespace AvConsoleToolkit.Commands.Cert
             AnsiConsole.MarkupLine($"  URL: [link]{url}[/]");
             AnsiConsole.MarkupLine("[dim]Press Ctrl+C to stop the server.[/]");
 
-            // Ensure a wwwroot directory exists for static file serving.
-            // Blazor Server requires this for framework scripts (_framework/blazor.web.js).
             var appDir = AppContext.BaseDirectory;
             var webRoot = Path.Combine(appDir, "wwwroot");
             Directory.CreateDirectory(webRoot);
@@ -54,6 +59,11 @@ namespace AvConsoleToolkit.Commands.Cert
                 WebRootPath = webRoot,
             });
 
+            // Force static web assets to load regardless of hosting environment.
+            // By default ASP.NET Core only activates static web assets in Development,
+            // but this server is always local, so we need them unconditionally.
+            builder.WebHost.UseStaticWebAssets();
+
             builder.Services.AddRazorComponents()
                 .AddInteractiveServerComponents();
 
@@ -62,12 +72,15 @@ namespace AvConsoleToolkit.Commands.Cert
 
             var app = builder.Build();
 
+            // MapStaticAssets serves Blazor framework files (blazor.web.js, etc.) via the
+            // build-generated static assets manifest (act.staticwebassets.endpoints.json).
+            // UseStaticFiles() alone does not serve these in .NET 9+.
             app.UseStaticFiles();
+            app.MapStaticAssets();
             app.UseAntiforgery();
 
             app.MapRazorComponents<AvConsoleToolkit.Web.App>()
-                .AddInteractiveServerRenderMode()
-                .AddAdditionalAssemblies(typeof(AvConsoleToolkit.Web.App).Assembly);
+                .AddInteractiveServerRenderMode();
 
             app.Urls.Clear();
             app.Urls.Add(url);
